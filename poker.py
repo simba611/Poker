@@ -1,13 +1,15 @@
 #!/usr/bin/env python3
 """Poker chips for friends. Run:  python3 poker.py   (Python 3.8+, no installs)
 Everyone on the same Wi-Fi opens the printed address on their phone."""
-import copy, json, os, secrets, socket, sys, threading
+import copy, json, os, secrets, socket, sys, threading, time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, urlparse
 
-SAVE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "poker_save.json")
+SAVE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "poker_rooms.json")
 LOCK = threading.Lock()
 STREETS = ["Pre-flop", "Flop", "Turn", "River"]
+SEATS = 10
+ROOMS = {}  # code -> {"g": game, "undo": [], "seen": time}
 
 
 def new_game():
@@ -185,6 +187,25 @@ def award(winners):
     end_hand()
 
 
+def free_seat(wanted):
+    taken = {p["seat"] for p in G["players"]}
+    if wanted is None:
+        wanted = next((i for i in range(SEATS) if i not in taken), None)
+        if wanted is None:
+            raise ValueError("Table is full")
+    wanted = int(wanted)
+    if not 0 <= wanted < SEATS or wanted in taken:
+        raise ValueError("That seat is taken")
+    return wanted
+
+
+def seat_player(p):
+    """Keep the list in seat order, which is the order of play."""
+    if p not in G["players"]:
+        G["players"].append(p)
+    G["players"].sort(key=lambda q: q["seat"])
+
+
 def command(d):
     global G
     cmd, token = d.get("cmd"), d.get("token")
@@ -194,13 +215,12 @@ def command(d):
         if not name:
             raise ValueError("Enter a name")
         p = next((p for p in G["players"] if p["name"].lower() == name.lower()), None)
-        if not p:
-            if len(G["players"]) >= 10:
-                raise ValueError("Table is full")
+        if not p:  # a matching name gets its old seat and chips back
+            seat = free_seat(d.get("seat"))
             p = {"id": secrets.token_hex(4), "token": secrets.token_hex(8), "name": name,
-                 "stack": G["start"], "in": False, "folded": False, "street": 0,
+                 "stack": G["start"], "in": False, "folded": False, "street": 0, "seat": seat,
                  "total": 0, "acted": None, "last": "", "out": False}
-            G["players"].append(p)
+            seat_player(p)
             G["host"] = G["host"] or p["id"]
             UNDO.clear()
             log(f"{name} joined")
@@ -210,6 +230,13 @@ def command(d):
     host = me["id"] == G["host"]
     if cmd in ("act", "start", "deal", "award") and d.get("v") != G["v"]:
         raise ValueError("Table changed, try again")
+    if cmd == "move":
+        if G["phase"] != "lobby":
+            raise ValueError("Change seats between hands")
+        me["seat"] = free_seat(d.get("seat"))
+        seat_player(me)
+        UNDO.clear()
+        return {}
     if cmd == "sitout":
         me["out"] = not me["out"]
         return {}
@@ -260,9 +287,6 @@ def command(d):
             raise ValueError("Chips can't be negative")
         player(d.get("id"))["stack"] = amount
         log(f"Host set {player(d.get('id'))['name']} to {amount}")
-    elif cmd == "up":
-        i = G["players"].index(player(d.get("id")))
-        G["players"].insert((i - 1) % len(G["players"]), G["players"].pop(i))
     elif cmd == "kick":
         if d.get("id") == G["host"]:
             raise ValueError("The host can't be removed")
@@ -289,7 +313,7 @@ def view(token):
 
 PAGE = r"""<!DOCTYPE html><html lang="en"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,viewport-fit=cover">
-<meta name="theme-color" content="#07090c"><title>Poker Night</title><style>
+<meta name="theme-color" content="#07090c"><title>Poker Night</title><script src="https://cdnjs.cloudflare.com/ajax/libs/qrcode-generator/1.4.4/qrcode.min.js"></script><style>
 *{box-sizing:border-box;margin:0;padding:0;-webkit-tap-highlight-color:transparent}
 html,body{height:100%;overflow:hidden;background:#07090c;color:#f6f1e4;font:15px system-ui,-apple-system,sans-serif}
 body{touch-action:manipulation;user-select:none;-webkit-user-select:none}
@@ -334,18 +358,27 @@ input[type=text],input[type=number]{background:#fff;color:#111;padding:12px;widt
 label{display:flex;gap:10px;padding:7px 2px;text-align:left}label input{width:22px;height:22px}
 .sheet{position:fixed;inset:0;z-index:6;background:#07090cf5;overflow:auto;padding:calc(14px + env(safe-area-inset-top)) 14px 30px;display:none;max-width:500px;margin:auto}
 .sm{font-size:13px;opacity:.7}
-#join{text-align:center;padding-top:22vh;z-index:5}
+#join{display:block;text-align:center;padding-top:10vh;z-index:5}
 #join h1{font-size:34px;color:#ffe38a;margin-bottom:20px}
+.seat.empty:active{transform:translate(-50%,-50%) scale(.94)}
+.seat.empty{width:62px;height:42px;padding:0;border-style:dashed;background:#0006;box-shadow:none;font-size:12px;font-weight:700;line-height:39px;cursor:pointer}
+.or{margin:22px 0 10px;opacity:.6}
+#code{letter-spacing:.35em;font-size:22px;font-weight:800}
+.big{font-size:44px;font-weight:900;letter-spacing:.18em;color:#ffe38a;margin:6px 0 14px}
+#qr{background:#fff;border-radius:18px;padding:12px;width:min(270px,80vw);margin:0 auto 14px}#qr svg{display:block;width:100%;height:auto}
+#share{text-align:center;z-index:7}
 #err{position:fixed;top:50px;left:20px;right:20px;z-index:9;background:#c0392b;border-radius:12px;padding:10px;text-align:center;display:none}
 </style></head><body><div id="err"></div>
-<div id="app"><header><div class="t" id="title">Poker Night</div><button class="mini" id="snd"></button><button class="mini" id="mb">☰ Menu</button></header>
+<div id="app"><header><div class="t" id="title">Poker Night</div><button class="mini" id="snd"></button><button class="mini" id="ib">▦ Invite</button><button class="mini" id="mb">☰ Menu</button></header>
 <div id="table"><canvas id="bg"></canvas><div id="mid"><div id="status"></div><div id="pot"></div><div id="cards"></div></div><div id="seats"></div><canvas id="fx"></canvas><div id="banner"></div></div>
 <div id="bar"></div></div>
-<div class="sheet" id="join"><h1>♠ Poker Night ♦</h1><input type="text" id="nm" maxlength="14" placeholder="Your name"><div class="row"><button class="go" id="jb">Take a seat</button></div></div>
+<div class="sheet" id="join"><h1>♠ Poker Night ♦</h1><input type="text" id="nm" maxlength="14" placeholder="Your name"><div class="row"><button class="go" id="new">Create a room</button></div><div class="or">or join a friend</div><input type="text" id="code" inputmode="numeric" maxlength="6" placeholder="000000"><div class="row"><button class="green" id="jb">Join room</button></div></div>
+<div class="sheet" id="share"></div>
 <div class="sheet" id="menu"></div>
 <script>
-let S=null,token='',last='',amt=0,picks={},busy=false,proxy=null,muted=false;
-try{token=localStorage.getItem('pk')||'';muted=localStorage.getItem('pkm')==='1'}catch(e){}
+let S=null,room='',token='',last='',amt=0,picks={},busy=false,proxy=null,muted=false;
+const store=(k,v)=>{try{if(v===undefined)return localStorage.getItem(k)||'';localStorage.setItem(k,v)}catch(e){return ''}};
+try{muted=localStorage.getItem('pkm')==='1'}catch(e){}
 const $=i=>document.getElementById(i);
 const esc=t=>String(t).replace(/[&<>"']/g,c=>'&#'+c.charCodeAt(0)+';');
 const name=id=>(S.players.find(p=>p.id===id)||{}).name||'';
@@ -422,12 +455,14 @@ function felt(){
  x.save();x.clip();for(let i=0;i<2600;i++){x.fillStyle=i%2?'#ffffff0c':'#00000018';x.fillRect(m+(i*97.31)%w,y+(i*57.77+i*i*.013)%h,1.3,1.3)}x.restore();
  rrect(x,m+14,y+14,w-28,h-28);x.strokeStyle='#e9d18a30';x.lineWidth=1.5;x.stroke();
  x.fillStyle='#ffffff12';x.font='900 24px Georgia,serif';x.textAlign='center';x.fillText('♠ ♥ ♣ ♦',W/2,H*.68)}
+const SEATS=10;let spots=[];
 function seatPos(){
- const n=S.players.length,mine=Math.max(0,S.players.findIndex(p=>p.id===S.me));pos={};
- S.players.forEach((p,i)=>{const a=Math.PI/2+2*Math.PI*((i-mine+n)%n)/n,c=Math.cos(a),s=Math.sin(a);
+ const me=S.players.find(p=>p.id===S.me),mine=me?me.seat:0;pos={};spots=[];
+ for(let i=0;i<SEATS;i++){const a=Math.PI/2+2*Math.PI*((i-mine+SEATS)%SEATS)/SEATS,c=Math.cos(a),s=Math.sin(a);
   // superellipse keeps ten seats apart on a tall narrow screen
   const sx=W/2+Math.sign(c)*Math.pow(Math.abs(c),.7)*(W/2-45),sy=H/2+Math.sign(s)*Math.pow(Math.abs(s),.85)*(H/2-30);
-  pos[p.id]={x:sx,y:sy,bx:sx+(W/2-sx)*(Math.abs(c)<.35?.36:.46),by:sy+(H/2-sy)*(Math.abs(c)<.35?.34:.12)}})}
+  spots.push({x:sx,y:sy,bx:sx+(W/2-sx)*(Math.abs(c)<.35?.36:.46),by:sy+(H/2-sy)*(Math.abs(c)<.35?.34:.12)})}
+ for(const p of S.players)pos[p.id]=spots[p.seat]}
 const potXY=()=>({x:W/2,y:H*.58});
 function scene(){
  felt();if(!S)return;
@@ -467,28 +502,44 @@ function effects(o,s){
 
 /* ---------- network ---------- */
 async function send(cmd,extra={}){
- if(busy)return;busy=true;
- try{const r=await fetch('/cmd',{method:'POST',body:JSON.stringify({cmd,token,v:S&&S.v,...extra})});const j=await r.json();
-  if(j.error)err(j.error);if(j.token){token=j.token;try{localStorage.setItem('pk',token)}catch(e){}}
+ if(busy)return;busy=true;let j={};
+ try{const r=await fetch('/cmd',{method:'POST',body:JSON.stringify({cmd,room,token,v:S&&S.v,...extra})});j=await r.json();
+  if(j.error)err(j.error);
+  if(j.room)enter(j.room);
+  if(j.token){token=j.token;store('pk_'+room,token);last=''}
  }catch(e){err('No connection')}
- busy=false;await poll()}
+ busy=false;await poll();return j}
+function enter(code){room=code;token=store('pk_'+code);S=null;last='';fly=[];sparks=[];history.replaceState(null,'','?room='+code)}
+function home(){room='';token='';S=null;last='';history.replaceState(null,'','/');
+ $('menu').style.display=$('share').style.display='none';$('join').style.display='block';$('code').value='';$('seats').innerHTML='';$('bar').innerHTML='';$('pot').textContent=$('status').textContent=''}
 async function poll(){
- try{const t=await (await fetch('/state?token='+token)).text();
-  if(t===last)return;const o=S;S=JSON.parse(t);last=t;
+ if(!room)return;const asked=room;
+ try{const t=await (await fetch('/state?room='+asked+'&token='+token)).text();
+  if(asked!==room||t===last)return;const n=JSON.parse(t);
+  if(n.error){err('Room '+asked+' not found');home();return}
+  const o=S;S=n;last=t;
   if(!o||o.v!==S.v){amt=0}
   if(!o||o.hand!==S.hand||o.phase!==S.phase)picks={};
   if(!o||o.turn!==S.turn)proxy=null;
+  $('join').style.display='none';
   seatPos();draw();effects(o,S)
  }catch(e){err('Reconnecting…')}}
+function invite(){
+ const url=location.origin+'/?room='+room,Q=$('share');
+ Q.innerHTML=`<h2>Scan to join</h2><div class="big">${esc(room)}</div><div id="qr"></div><div class="sm" style="word-break:break-all;user-select:text;-webkit-user-select:text">${esc(url)}</div><div class="row"><button id="cp">Copy link</button><button class="go" id="qc">Done</button></div>`;
+ if(window.qrcode){const q=qrcode(0,'M');q.addData(url);q.make();$('qr').innerHTML=q.createSvgTag({cellSize:6,margin:12,scalable:true})}
+ else $('qr').style.display='none';
+ Q.style.display='block';
+ $('qc').onclick=()=>Q.style.display='none';
+ $('cp').onclick=()=>navigator.clipboard?navigator.clipboard.writeText(url).then(()=>$('cp').textContent='Copied ✓',()=>err('Copy failed')):err('Press and hold the link to copy')}
 
 /* ---------- screen ---------- */
 function draw(){
  const me=S.players.find(p=>p.id===S.me);
- $('join').style.display=me?'none':'block';
  seatPos();
  const lobby=S.phase==='lobby';
  shownPot=Math.max(0,S.pot-S.players.reduce((a,p)=>a+p.street,0));
- $('title').textContent=`Hand ${S.hand} · Blinds ${S.sb}/${S.bb}`;
+ $('title').textContent=`#${S.room} · ${S.sb}/${S.bb}`;
  $('pot').textContent=S.pot?S.pot:'';
  $('status').textContent={lobby:S.hand?'Hand over':'Waiting to start',betting:S.streetName,deal:'Deal the '+S.streetName.toLowerCase(),showdown:'Showdown'}[S.phase];
  const dealt=lobby?0:S.phase==='showdown'?5:[0,3,4,5][Math.max(0,S.street-(S.phase==='deal'?1:0))];
@@ -497,10 +548,20 @@ function draw(){
  $('seats').innerHTML=S.players.map(p=>{const q=pos[p.id];
   const tags=(p.id===S.dealer?'<span class="tag l">D</span>':'')+(p.id===S.sbp?'<span class="tag sb">SB</span>':p.id===S.bbp?'<span class="tag bb">BB</span>':'');
   const sub=p.out?'sitting out':(!lobby&&!p.in)?'next hand':p.last;
-  return `<div class="seat ${p.id===S.me?'me':''} ${p.id===S.turn?'turn':''} ${p.folded?'fold':''}" style="left:${q.x}px;top:${q.y}px">${tags}<div class="n">${esc(p.name)}</div><div class="s">${p.stack}</div><div class="a">${esc(sub||' ')}</div></div>`+(p.street?`<div class="bet" style="left:${q.bx}px;top:${q.by+8}px">${p.street}</div>`:'')}).join('');
+  return `<div class="seat ${p.id===S.me?'me':''} ${p.id===S.turn?'turn':''} ${p.folded?'fold':''}" style="left:${q.x}px;top:${q.y}px">${tags}<div class="n">${esc(p.name)}</div><div class="s">${p.stack}</div><div class="a">${esc(sub||' ')}</div></div>`+(p.street?`<div class="bet" style="left:${q.bx}px;top:${q.by+8}px">${p.street}</div>`:'')}).join('')+spots.map((q,i)=>S.players.some(p=>p.seat===i)||(me&&!lobby)?'':`<button class="seat empty" data-seat="${i}" style="left:${q.x}px;top:${q.y}px">${me?'Move':'+ Sit'}</button>`).join('');
+ $('seats').querySelectorAll('[data-seat]').forEach(e=>e.onclick=()=>sit(+e.dataset.seat));
  scene();
- if(me)bar(me,S.me===S.host);else $('bar').innerHTML='';
+ if(me)bar(me,S.me===S.host);
+ else{const full=S.players.length>=SEATS;
+  // keep the name box intact while someone is typing in it
+  if(!$('sn'))$('bar').innerHTML=`<div><b>${full?'Table is full. Rejoining? Enter your name.':'Enter your name, then tap an empty seat'}</b></div><div class="row"><input type="text" id="sn" maxlength="14" placeholder="Your name" value="${esc(store('pkn'))}"></div><div class="row"><button class="mini" id="rj">Rejoin with this name</button><button class="mini" id="lv">Leave room</button></div>`;
+  $('rj').onclick=()=>{if(S.players.some(p=>p.name.toLowerCase()===$('sn').value.trim().toLowerCase()))sit();else err('No player with that name. Tap a seat.')};
+  $('lv').onclick=home}
  if($('menu').style.display==='block'&&!$('menu').contains(document.activeElement))menu()}
+function sit(seat){
+ if(S.me)return send('move',{seat});
+ const n=$('sn').value.trim();if(!n){err('Enter your name first');$('sn').focus();return}
+ store('pkn',n);document.activeElement.blur();send('join',{name:n,seat})}
 function bar(me,host){
  const B=$('bar');
  if(S.phase==='lobby'){B.innerHTML=host?'<button class="go" id="x" style="width:100%">Deal new hand</button>':`<div>Waiting for ${esc(name(S.host))} to start…</div>`;if(host)$('x').onclick=()=>send('start');return}
@@ -536,11 +597,13 @@ function bar(me,host){
 function menu(){
  const me=S.players.find(p=>p.id===S.me);if(!me)return;const host=S.me===S.host,lobby=S.phase==='lobby',M=$('menu'),y=M.scrollTop;
  let h=`<div class="row"><button id="cl">✕ Close</button></div><div class="row"><button id="so">${me.out?'I\'m back':'Sit out next hand'}</button>${host?'<button id="un">Undo last step</button>':''}</div>`;
- if(host&&lobby){h+='<h3 style="margin-top:18px">Players</h3>'+S.players.map(p=>`<div style="margin-top:12px"><b>${esc(p.name)}</b> · ${p.stack}<div class="row"><button class="mini" data-c="up" data-id="${p.id}">↑ Seat</button><button class="mini" data-c="rebuy" data-id="${p.id}">+${S.start}</button><button class="mini" data-c="set" data-id="${p.id}">Set chips</button><button class="mini" data-c="kick" data-id="${p.id}">Remove</button></div></div>`).join('')+
+ if(host&&lobby){h+='<h3 style="margin-top:18px">Players</h3>'+S.players.map(p=>`<div style="margin-top:12px"><b>${esc(p.name)}</b> · ${p.stack}<div class="row"><button class="mini" data-c="rebuy" data-id="${p.id}">+${S.start}</button><button class="mini" data-c="set" data-id="${p.id}">Set chips</button><button class="mini" data-c="kick" data-id="${p.id}">Remove</button></div></div>`).join('')+
   `<h3 style="margin-top:18px">Settings</h3><div class="row sm"><span>Start chips</span><span>Small blind</span><span>Big blind</span></div><div class="row"><input id="s0" type="number" value="${S.start}"><input id="s1" type="number" value="${S.sb}"><input id="s2" type="number" value="${S.bb}"></div><div class="row"><button id="sv">Save</button><button class="red" id="rs">Reset chips</button></div>`}
  else if(host)h+='<p class="sm" style="margin-top:12px">Player and blind settings appear between hands.</p>';
  h+=`<h3 style="margin-top:18px">History</h3><div class="sm">${S.log.slice().reverse().map(esc).join('<br>')}</div>`;
+ h+='<div class="row" style="margin-top:20px"><button id="ex">Exit to home screen</button></div>';
  M.innerHTML=h;M.scrollTop=y;
+ $('ex').onclick=home;
  $('cl').onclick=()=>M.style.display='none';
  $('so').onclick=()=>send('sitout');
  if($('un'))$('un').onclick=()=>send('undo');
@@ -549,10 +612,46 @@ function menu(){
   else if(c!=='kick'||confirm('Remove player?'))send(c,{id})});
  if($('sv')){$('sv').onclick=()=>{document.activeElement.blur();send('settings',{start:$('s0').value,sb:$('s1').value,bb:$('s2').value})};
   $('rs').onclick=()=>{if(confirm('Reset everyone to the starting chips?'))send('reset')}}}
-$('mb').onclick=()=>{$('menu').style.display='block';menu()};
-$('jb').onclick=()=>{unlock();send('join',{name:$('nm').value})};
+$('ib').onclick=()=>{if(room)invite()};
+$('mb').onclick=()=>{if(!S)return;$('menu').style.display='block';menu()};
+$('new').onclick=async()=>{unlock();const n=$('nm').value.trim();if(!n)return err('Enter your name first');store('pkn',n);room='';token='';const j=await send('create',{name:n});if(j&&j.room)invite()};
+$('jb').onclick=async()=>{unlock();const c=$('code').value.trim();if(!/^\d{6}$/.test(c))return err('Enter the 6-digit code');const n=$('nm').value.trim();if(n)store('pkn',n);enter(c);await poll()};
+$('nm').value=store('pkn');
+{const c=new URLSearchParams(location.search).get('room');if(/^\d{6}$/.test(c||'')){enter(c);$('join').style.display='none'}}
 (async function loop(){if(!busy)await poll();setTimeout(loop,800)})();
 </script></body></html>"""
+
+
+def handle(body):
+    """Run one command inside its room. The caller holds LOCK."""
+    global G, UNDO
+    if body.get("cmd") == "create":
+        if not str(body.get("name", "")).strip():
+            raise ValueError("Enter your name first")
+        for code in [c for c, r in ROOMS.items() if time.time() - r["seen"] > 86400]:
+            del ROOMS[code]
+        if len(ROOMS) >= 200:
+            raise ValueError("Too many rooms, try again later")
+        code = str(secrets.randbelow(900000) + 100000)
+        while code in ROOMS:
+            code = str(secrets.randbelow(900000) + 100000)
+        G, UNDO = new_game(), []
+        out = command({"cmd": "join", "name": body["name"]})
+        ROOMS[code] = {"g": G, "undo": UNDO, "seen": time.time()}
+        return {**out, "room": code}
+    room = ROOMS.get(str(body.get("room")))
+    if not room:
+        raise ValueError("Room not found")
+    G, UNDO = copy.deepcopy(room["g"]), list(room["undo"])  # commit only on success
+    out = command(body)
+    G["v"] += 1
+    room.update({"g": G, "undo": UNDO, "seen": time.time()})
+    return out
+
+
+def save():
+    with open(SAVE, "w") as f:
+        json.dump({c: {"g": r["g"], "seen": r["seen"]} for c, r in ROOMS.items()}, f)
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -566,27 +665,30 @@ class Handler(BaseHTTPRequestHandler):
         self.wfile.write(data)
 
     def do_GET(self):
+        global G
         url = urlparse(self.path)
         if url.path == "/state":
+            q = parse_qs(url.query)
+            code = q.get("room", [""])[0]
             with LOCK:
-                out = json.dumps(view(parse_qs(url.query).get("token", [""])[0]))
+                room = ROOMS.get(code)
+                if room:
+                    room["seen"] = time.time()
+                    G = room["g"]
+                    out = view(q.get("token", [""])[0])
+                    out["room"] = code
+                else:
+                    out = {"error": "noroom"}
+                out = json.dumps(out)
             return self.reply(out)
         self.reply(PAGE, "text/html")
 
     def do_POST(self):
-        global G
         try:
             body = json.loads(self.rfile.read(min(int(self.headers["Content-Length"]), 10000)))
             with LOCK:
-                backup = copy.deepcopy(G)
-                try:
-                    out = command(body)
-                except Exception:
-                    G = backup
-                    raise
-                G["v"] += 1
-                with open(SAVE, "w") as f:
-                    json.dump(G, f)
+                out = handle(body)
+                save()
         except ValueError as e:
             out = {"error": str(e)}
         except Exception:
@@ -612,7 +714,7 @@ if __name__ == "__main__":
     port = int(sys.argv[1]) if len(sys.argv) > 1 else 8000
     if os.path.exists(SAVE):
         with open(SAVE) as f:
-            G = json.load(f)
-        print("Resumed saved game (delete poker_save.json to start fresh)")
+            ROOMS.update({c: {**r, "undo": []} for c, r in json.load(f).items()})
+        print(f"Resumed {len(ROOMS)} room(s) (delete poker_rooms.json to start fresh)")
     print(f"\n  Open on every phone:  http://{lan_ip()}:{port}\n  Ctrl+C to stop\n")
     ThreadingHTTPServer(("0.0.0.0", port), Handler).serve_forever()
